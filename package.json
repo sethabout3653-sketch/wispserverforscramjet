@@ -1,0 +1,12 @@
+{
+  "name": "scramjet-wisp-render",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "NODE_OPTIONS=--max-old-space-size=384 node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  }
+}
