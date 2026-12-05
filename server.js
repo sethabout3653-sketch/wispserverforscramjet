@@ -24,9 +24,13 @@ const CLOSE_TIMEOUT = 0x43;
 const CLOSE_REFUSED = 0x44;
 const CLOSE_BLOCKED = 0x48;
 
-const INITIAL_WINDOW = 128;
-const MAX_STREAMS_PER_WS = 64;
+// Memory & backpressure guards for streaming video (like YouTube)
+const INITIAL_WINDOW = 64;
+const MAX_STREAMS_PER_WS = 48;
 const CONNECT_TIMEOUT_MS = 10000;
+const IDLE_STREAM_TIMEOUT_MS = 120000; // 2 min idle timeout to free stale video streams
+const MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024; // 2 MB cap before pausing TCP reads
+const MAX_TCP_BUFFERED_BYTES = 2 * 1024 * 1024; // 2 MB cap before pausing WS reads
 const decoder = new TextDecoder();
 
 function isAllowedTarget(hostname, port) {
@@ -60,11 +64,21 @@ function isAllowedTarget(hostname, port) {
 class WispClientSession {
   constructor(ws) {
     this.ws = ws;
-    this.streams = new Map(); // streamId -> { kind, socket, closed }
+    this.streams = new Map();
     this.closed = false;
+    this.wsPausedForBackpressure = false;
 
     this.ws.on("message", (raw, isBinary) => {
-      if (!isBinary) return;
+      if (!isBinary || this.closed) return;
+
+      // Apply backpressure if outbound TCP sockets are backing up in memory
+      if (!this.wsPausedForBackpressure && this.getMaxTcpBuffer() > MAX_TCP_BUFFERED_BYTES) {
+        this.wsPausedForBackpressure = true;
+        try {
+          this.ws.pause();
+        } catch {}
+      }
+
       const bytes = Buffer.isBuffer(raw)
         ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
         : new Uint8Array(raw);
@@ -74,11 +88,51 @@ class WispClientSession {
       });
     });
 
+    this.ws.on("drain", () => {
+      this.resumeAllTcpSockets();
+    });
+
     this.ws.on("close", () => this.destroyAll());
     this.ws.on("error", () => this.destroyAll());
 
-    // Initial flow-control credit on stream 0
     this.sendContinue(0, INITIAL_WINDOW);
+  }
+
+  getMaxTcpBuffer() {
+    let max = 0;
+    for (const entry of this.streams.values()) {
+      if (entry.kind === "tcp" && entry.socket.writableLength > max) {
+        max = entry.socket.writableLength;
+      }
+    }
+    return max;
+  }
+
+  resumeAllTcpSockets() {
+    for (const entry of this.streams.values()) {
+      if (entry.kind === "tcp" && !entry.closed && entry.socket.isPaused()) {
+        entry.socket.resume();
+      }
+    }
+  }
+
+  maybeResumeWs() {
+    if (!this.wsPausedForBackpressure || this.closed) return;
+    if (this.getMaxTcpBuffer() < MAX_TCP_BUFFERED_BYTES / 2) {
+      this.wsPausedForBackpressure = false;
+      try {
+        this.ws.resume();
+      } catch {}
+    }
+  }
+
+  touchStream(entry) {
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+    }
+    entry.idleTimer = setTimeout(() => {
+      this.closeStream(entry.id, CLOSE_TIMEOUT, true);
+    }, IDLE_STREAM_TIMEOUT_MS);
   }
 
   async handlePacket(pkt) {
@@ -137,17 +191,36 @@ class WispClientSession {
     const socket = net.connect({ host: hostname, port });
     socket.setTimeout(CONNECT_TIMEOUT_MS);
 
-    const entry = { kind: "tcp", socket, closed: false };
+    const entry = {
+      id: streamId,
+      kind: "tcp",
+      socket,
+      closed: false,
+      idleTimer: null,
+    };
     this.streams.set(streamId, entry);
+    this.touchStream(entry);
 
     socket.once("connect", () => {
       if (entry.closed) return;
       socket.setTimeout(0);
+      this.touchStream(entry);
       this.sendContinue(streamId, INITIAL_WINDOW);
+    });
+
+    socket.on("drain", () => {
+      this.maybeResumeWs();
     });
 
     socket.on("data", (chunk) => {
       if (entry.closed) return;
+      this.touchStream(entry);
+
+      // Pause reading from remote TCP socket if WebSocket outbound buffer is full
+      if (this.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES && !socket.isPaused()) {
+        socket.pause();
+      }
+
       this.sendData(streamId, new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
     });
 
@@ -167,11 +240,21 @@ class WispClientSession {
 
   openUdpStream(streamId, hostname, port) {
     const udpSocket = dgram.createSocket("udp4");
-    const entry = { kind: "udp", socket: udpSocket, port, hostname, closed: false };
+    const entry = {
+      id: streamId,
+      kind: "udp",
+      socket: udpSocket,
+      port,
+      hostname,
+      closed: false,
+      idleTimer: null,
+    };
     this.streams.set(streamId, entry);
+    this.touchStream(entry);
 
     udpSocket.on("message", (msg) => {
       if (entry.closed) return;
+      this.touchStream(entry);
       this.sendData(streamId, new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength));
     });
 
@@ -185,11 +268,21 @@ class WispClientSession {
   handleData(streamId, payload) {
     const entry = this.streams.get(streamId);
     if (!entry || entry.closed) return;
+    this.touchStream(entry);
 
     if (entry.kind === "tcp") {
       try {
-        entry.socket.write(payload);
-        this.sendContinue(streamId, 1);
+        const canContinue = entry.socket.write(payload);
+        if (canContinue) {
+          this.sendContinue(streamId, 1);
+        } else {
+          entry.socket.once("drain", () => {
+            if (!entry.closed) {
+              this.sendContinue(streamId, 1);
+              this.maybeResumeWs();
+            }
+          });
+        }
       } catch {
         this.closeStream(streamId, CLOSE_NETWORK_ERROR, true);
       }
@@ -206,6 +299,11 @@ class WispClientSession {
 
   sendData(streamId, data) {
     if (this.ws.readyState !== WebSocket.OPEN) return;
+    if (this.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES * 2) {
+      this.destroyAll();
+      return;
+    }
+
     const frame = new Uint8Array(5 + data.byteLength);
     const view = new DataView(frame.buffer);
     view.setUint8(0, PACKET_DATA);
@@ -242,6 +340,11 @@ class WispClientSession {
     if (entry.closed) return;
     entry.closed = true;
 
+    if (entry.idleTimer) {
+      clearTimeout(entry.idleTimer);
+      entry.idleTimer = null;
+    }
+
     if (notifyClient) {
       this.sendClose(streamId, reason);
     }
@@ -249,6 +352,7 @@ class WispClientSession {
     try {
       entry.socket.destroy();
     } catch {}
+    this.maybeResumeWs();
   }
 
   destroyAll() {
@@ -264,6 +368,22 @@ class WispClientSession {
 }
 
 const server = http.createServer((req, res) => {
+  if (req.url === "/health") {
+    const mem = process.memoryUsage();
+    res.writeHead(200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        rssMB: Math.round(mem.rss / 1024 / 1024),
+        heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
+      })
+    );
+    return;
+  }
+
   res.writeHead(200, {
     "Content-Type": "text/plain; charset=utf-8",
     "Access-Control-Allow-Origin": "*",
@@ -273,7 +393,11 @@ const server = http.createServer((req, res) => {
   res.end("Wisp server running");
 });
 
-const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: 4 * 1024 * 1024, // 4 MB max single WS message
+  perMessageDeflate: false, // Avoid extra zlib memory per connection
+});
 
 server.on("upgrade", (req, socket, head) => {
   wss.handleUpgrade(req, socket, head, (ws) => {
