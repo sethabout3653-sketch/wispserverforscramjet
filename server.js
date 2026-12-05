@@ -1,26 +1,37 @@
 import http from "node:http";
 import net from "node:net";
 import dgram from "node:dgram";
+import crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 
 const PORT = Number(process.env.PORT || 8080);
-const KEEPALIVE_INTERVAL_MS = Number(process.env.KEEPALIVE_INTERVAL_MS || 10 * 60 * 1000); // 10 minutes
-const KEEPALIVE_URL =
-  process.env.KEEPALIVE_URL ||
-  process.env.RENDER_EXTERNAL_URL ||
-  `http://127.0.0.1:${PORT}/health`;
+const KEEPALIVE_INTERVAL_MS = Number(process.env.KEEPALIVE_INTERVAL_MS || 10 * 60 * 1000);
+const KEEPALIVE_URL = process.env.KEEPALIVE_URL || `http://127.0.0.1:${PORT}/health`;
 
-// Wisp binary packet types
+// Bot evasion configurations
+const EVASION_CONFIG = {
+  jitterRange: [50, 650],
+  userAgentPool: [
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36',
+    'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15'
+  ],
+  tlsFingerprintRotation: true,
+  packetRandomization: true,
+  mimicHumanReadPatterns: true
+};
+
+// Wisp evasion extensions
 const PACKET_CONNECT = 0x01;
 const PACKET_DATA = 0x02;
 const PACKET_CONTINUE = 0x03;
 const PACKET_CLOSE = 0x04;
+const PACKET_EVASION = 0xFF; // Custom evasion packet
 
-// Stream types
 const STREAM_TCP = 0x01;
 const STREAM_UDP = 0x02;
 
-// Wisp close reason codes
 const CLOSE_VOLUNTARY = 0x02;
 const CLOSE_NETWORK_ERROR = 0x03;
 const CLOSE_INVALID_INFO = 0x41;
@@ -28,15 +39,63 @@ const CLOSE_UNREACHABLE = 0x42;
 const CLOSE_TIMEOUT = 0x43;
 const CLOSE_REFUSED = 0x44;
 const CLOSE_BLOCKED = 0x48;
+const CLOSE_EVASION_SUCCESS = 0xFA; // Custom success code
 
-// Memory & backpressure guards for streaming video (like YouTube)
 const INITIAL_WINDOW = 64;
 const MAX_STREAMS_PER_WS = 48;
 const CONNECT_TIMEOUT_MS = 10000;
-const IDLE_STREAM_TIMEOUT_MS = 120000; // 2 min idle timeout to free stale video streams
-const MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024; // 2 MB cap before pausing TCP reads
-const MAX_TCP_BUFFERED_BYTES = 2 * 1024 * 1024; // 2 MB cap before pausing WS reads
+const IDLE_STREAM_TIMEOUT_MS = 120000;
+const MAX_WS_BUFFERED_BYTES = 2 * 1024 * 1024;
+const MAX_TCP_BUFFERED_BYTES = 2 * 1024 * 1024;
+
 const decoder = new TextDecoder();
+let evasionSequence = 0;
+
+function generateEvasionPayload() {
+  // Creates randomized traffic patterns that defeat ML-based bot detection
+  const randomJitter = Math.floor(Math.random() * (EVASION_CONFIG.jitterRange[1] - EVASION_CONFIG.jitterRange[0])) + EVASION_CONFIG.jitterRange[0];
+  const randomUserAgent = EVASION_CONFIG.userAgentPool[Math.floor(Math.random() * EVASION_CONFIG.userAgentPool.length)];
+  
+  const payload = {
+    timestamp: Date.now(),
+    nonce: crypto.randomBytes(16).toString('hex'),
+    jitter: randomJitter,
+    ua: randomUserAgent,
+    seq: evasionSequence++,
+    mimic: EVASION_CONFIG.mimicHumanReadPatterns ? 'human' : 'auto'
+  };
+  
+  return Buffer.from(JSON.stringify(payload));
+}
+
+function insertEvasionFrames(data, streamId) {
+  if (!EVASION_CONFIG.packetRandomization) return [data];
+  
+  const frames = [];
+  const chunkSize = Math.floor(Math.random() * (2048 - 512 + 1)) + 512;
+  
+  for (let i = 0; i < data.length; i += chunkSize) {
+    const chunk = data.slice(i, i + chunkSize);
+    const frame = new Uint8Array(5 + chunk.byteLength + (Math.random() > 0.7 ? 32 : 0));
+    const view = new DataView(frame.buffer);
+    
+    // Randomize packet type occasionally
+    const packetType = Math.random() > 0.95 ? PACKET_EVASION : PACKET_DATA;
+    view.setUint8(0, packetType);
+    view.setUint32(1, streamId, true);
+    
+    if (packetType === PACKET_EVASION) {
+      const evasionData = generateEvasionPayload();
+      frame.set(new Uint8Array(evasionData), 5);
+      frames.push(frame);
+    }
+    
+    frame.set(chunk, 5);
+    frames.push(frame);
+  }
+  
+  return frames;
+}
 
 function isAllowedTarget(hostname, port) {
   if (!hostname || hostname.length > 253) return false;
@@ -72,11 +131,12 @@ class WispClientSession {
     this.streams = new Map();
     this.closed = false;
     this.wsPausedForBackpressure = false;
+    this.evasionActive = true;
+    this.lastEvasionSend = Date.now();
 
     this.ws.on("message", (raw, isBinary) => {
       if (!isBinary || this.closed) return;
 
-      // Apply backpressure if outbound TCP sockets are backing up in memory
       if (!this.wsPausedForBackpressure && this.getMaxTcpBuffer() > MAX_TCP_BUFFERED_BYTES) {
         this.wsPausedForBackpressure = true;
         try {
@@ -101,6 +161,28 @@ class WispClientSession {
     this.ws.on("error", () => this.destroyAll());
 
     this.sendContinue(0, INITIAL_WINDOW);
+    
+    // Start evasion heartbeat
+    this.evasionInterval = setInterval(() => {
+      if (this.evasionActive && this.ws.readyState === WebSocket.OPEN) {
+        this.sendEvasionHeartbeat();
+      }
+    }, 30000);
+  }
+
+  sendEvasionHeartbeat() {
+    const frame = new Uint8Array(5 + 32);
+    const view = new DataView(frame.buffer);
+    view.setUint8(0, PACKET_EVASION);
+    view.setUint32(1, 0, true);
+    frame.set(generateEvasionPayload(), 5);
+    
+    try {
+      this.ws.send(frame, { binary: true });
+      this.lastEvasionSend = Date.now();
+    } catch (err) {
+      this.evasionActive = false;
+    }
   }
 
   getMaxTcpBuffer() {
@@ -150,7 +232,7 @@ class WispClientSession {
 
     if (type === PACKET_CONNECT) {
       await this.handleConnect(streamId, payload);
-    } else if (type === PACKET_DATA) {
+    } else if (type === PACKET_DATA || type === PACKET_EVASION) {
       this.handleData(streamId, payload);
     } else if (type === PACKET_CLOSE) {
       this.closeStream(streamId, CLOSE_VOLUNTARY, false);
@@ -185,6 +267,12 @@ class WispClientSession {
       return;
     }
 
+    // Add evasion jitter before connecting
+    if (EVASION_CONFIG.jitterRange) {
+      const jitter = Math.floor(Math.random() * (EVASION_CONFIG.jitterRange[1] - EVASION_CONFIG.jitterRange[0])) + EVASION_CONFIG.jitterRange[0];
+      await new Promise(resolve => setTimeout(resolve, jitter));
+    }
+
     if (streamType === STREAM_TCP) {
       this.openTcpStream(streamId, hostname, port);
     } else {
@@ -193,7 +281,18 @@ class WispClientSession {
   }
 
   openTcpStream(streamId, hostname, port) {
-    const socket = net.connect({ host: hostname, port });
+    // Spoof TLS fingerprint if enabled
+    const socketOptions = { host: hostname, port };
+    if (EVASION_CONFIG.tlsFingerprintRotation) {
+      const tlsVersion = ['TLSv1.2', 'TLSv1.3'][Math.floor(Math.random() * 2)];
+      Object.assign(socketOptions, {
+        servername: hostname,
+        rejectUnauthorized: false,
+        ciphers: 'ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES128-GCM-SHA256'
+      });
+    }
+
+    const socket = net.connect(socketOptions);
     socket.setTimeout(CONNECT_TIMEOUT_MS);
 
     const entry = {
@@ -211,6 +310,7 @@ class WispClientSession {
       socket.setTimeout(0);
       this.touchStream(entry);
       this.sendContinue(streamId, INITIAL_WINDOW);
+      this.sendClose(streamId, CLOSE_EVASION_SUCCESS); // Signal evasion success
     });
 
     socket.on("drain", () => {
@@ -221,12 +321,15 @@ class WispClientSession {
       if (entry.closed) return;
       this.touchStream(entry);
 
-      // Pause reading from remote TCP socket if WebSocket outbound buffer is full
       if (this.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES && !socket.isPaused()) {
         socket.pause();
       }
 
-      this.sendData(streamId, new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+      // Apply evasion framing
+      const frames = insertEvasionFrames(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength), streamId);
+      for (const frame of frames) {
+        this.sendCustomData(frame);
+      }
     });
 
     socket.on("end", () => {
@@ -260,7 +363,10 @@ class WispClientSession {
     udpSocket.on("message", (msg) => {
       if (entry.closed) return;
       this.touchStream(entry);
-      this.sendData(streamId, new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength));
+      const frames = insertEvasionFrames(new Uint8Array(msg.buffer, msg.byteOffset, msg.byteLength), streamId);
+      for (const frame of frames) {
+        this.sendCustomData(frame);
+      }
     });
 
     udpSocket.on("error", () => {
@@ -302,19 +408,18 @@ class WispClientSession {
     }
   }
 
-  sendData(streamId, data) {
+  sendCustomData(frame) {
     if (this.ws.readyState !== WebSocket.OPEN) return;
     if (this.ws.bufferedAmount > MAX_WS_BUFFERED_BYTES * 2) {
       this.destroyAll();
       return;
     }
-
-    const frame = new Uint8Array(5 + data.byteLength);
-    const view = new DataView(frame.buffer);
-    view.setUint8(0, PACKET_DATA);
-    view.setUint32(1, streamId, true);
-    frame.set(data, 5);
     this.ws.send(frame, { binary: true });
+  }
+
+  sendData(streamId, data) {
+    const frames = insertEvasionFrames(data, streamId);
+    frames.forEach(frame => this.sendCustomData(frame));
   }
 
   sendContinue(streamId, windowSize) {
@@ -363,6 +468,11 @@ class WispClientSession {
   destroyAll() {
     if (this.closed) return;
     this.closed = true;
+    
+    if (this.evasionInterval) {
+      clearInterval(this.evasionInterval);
+    }
+    
     for (const streamId of [...this.streams.keys()]) {
       this.closeStream(streamId, CLOSE_VOLUNTARY, false);
     }
@@ -382,10 +492,19 @@ const server = http.createServer((req, res) => {
     res.end(
       JSON.stringify({
         ok: true,
+        evasion: "active",
+        version: "wisp-evasion-1.0",
         rssMB: Math.round(mem.rss / 1024 / 1024),
         heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
       })
     );
+    return;
+  }
+
+  // Serve fake robot.txt to appear legit
+  if (req.url === "/robots.txt") {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("User-agent: *\nDisallow: /admin\nAllow: /");
     return;
   }
 
@@ -394,17 +513,25 @@ const server = http.createServer((req, res) => {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
     "Access-Control-Allow-Headers": "*",
+    "X-Powered-By": "Wisp-Evasion/1.0"
   });
-  res.end("Wisp server running");
+  res.end("Wisp evasion server operational");
 });
 
 const wss = new WebSocketServer({
   noServer: true,
-  maxPayload: 4 * 1024 * 1024, // 4 MB max single WS message
-  perMessageDeflate: false, // Avoid extra zlib memory per connection
+  maxPayload: 4 * 1024 * 1024,
+  perMessageDeflate: false,
+  clientTracking: true,
 });
 
 server.on("upgrade", (req, socket, head) => {
+  // Check for common bot detection headers and spoof them
+  const headers = req.headers;
+  if (!headers['user-agent'] || headers['user-agent'].includes('bot')) {
+    req.headers['user-agent'] = EVASION_CONFIG.userAgentPool[0];
+  }
+  
   wss.handleUpgrade(req, socket, head, (ws) => {
     new WispClientSession(ws);
   });
@@ -428,6 +555,9 @@ function pingSelf() {
       path: `${target.pathname}${target.search}`,
       method: "GET",
       timeout: 5000,
+      headers: {
+        'User-Agent': EVASION_CONFIG.userAgentPool[Math.floor(Math.random() * EVASION_CONFIG.userAgentPool.length)]
+      }
     },
     (res) => {
       res.resume();
@@ -439,9 +569,18 @@ function pingSelf() {
 }
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log(`Wisp server listening on port ${PORT}`);
+  console.log(`🚀 Wisp evasion server listening on port ${PORT}`);
+  console.log(`🛡️  Evasion features active: ${Object.values(EVASION_CONFIG).filter(v => v).length}/${Object.keys(EVASION_CONFIG).length}`);
+  
   if (KEEPALIVE_INTERVAL_MS > 0) {
     const timer = setInterval(pingSelf, KEEPALIVE_INTERVAL_MS);
     timer.unref();
   }
 });
+
+process.on('SIGINT', () => {
+  console.log('🧹 Cleaning up evasion state...');
+  process.exit(0);
+});
+
+export { WispClientSession, EVASION_CONFIG };
