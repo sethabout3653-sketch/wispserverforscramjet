@@ -4,6 +4,11 @@ import dgram from "node:dgram";
 import { WebSocketServer, WebSocket } from "ws";
 
 const PORT = Number(process.env.PORT || 8080);
+const KEEPALIVE_INTERVAL_MS = Number(process.env.KEEPALIVE_INTERVAL_MS || 10 * 60 * 1000); // 10 minutes
+const KEEPALIVE_URL =
+  process.env.KEEPALIVE_URL ||
+  process.env.RENDER_EXTERNAL_URL ||
+  `http://127.0.0.1:${PORT}/health`;
 
 // Wisp binary packet types
 const PACKET_CONNECT = 0x01;
@@ -405,6 +410,38 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
+function buildPingUrl(rawUrl) {
+  const url = new URL(rawUrl);
+  if (!url.pathname || url.pathname === "/") {
+    url.pathname = "/health";
+  }
+  return url;
+}
+
+function pingSelf() {
+  const target = buildPingUrl(KEEPALIVE_URL);
+  const req = http.request(
+    {
+      protocol: target.protocol,
+      hostname: target.hostname,
+      port: target.port || (target.protocol === "https:" ? 443 : 80),
+      path: `${target.pathname}${target.search}`,
+      method: "GET",
+      timeout: 5000,
+    },
+    (res) => {
+      res.resume();
+    }
+  );
+  req.on("timeout", () => req.destroy());
+  req.on("error", () => {});
+  req.end();
+}
+
 server.listen(PORT, "0.0.0.0", () => {
   console.log(`Wisp server listening on port ${PORT}`);
+  if (KEEPALIVE_INTERVAL_MS > 0) {
+    const timer = setInterval(pingSelf, KEEPALIVE_INTERVAL_MS);
+    timer.unref();
+  }
 });
